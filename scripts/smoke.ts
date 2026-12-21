@@ -155,9 +155,9 @@ async function main() {
 
   const dn = await http('POST', '/users/me/display-name', { display_name: 'Alice' }, t1);
   ok(dn.status === 200 && dn.json?.display_name === 'Alice', 'set display-name', dn.json);
-  const prof = await http('GET', `/users/${alice}/profile`);
+  const prof = await http('GET', `/users/${alice}/profile`, undefined, t2);
   ok(prof.json?.display_name === 'Alice', 'profile shows display name', prof.json);
-  const pres = await http('GET', `/users/${alice}/presence`);
+  const pres = await http('GET', `/users/${alice}/presence`, undefined, t2);
   ok(pres.status === 200 && pres.json?.online === false, 'presence offline', pres.json);
 
   const uf = await http('POST', '/auth/user-form', { username: charlie, password: 'pass1234', public_key: PK });
@@ -247,9 +247,13 @@ async function main() {
   const noFlush = await bobWs.waitFor((f) => f.type === 'message', 1500);
   ok(noFlush === null, 'offline message NOT stored (no flush)', noFlush);
 
-  // Presence: alice online → bob's connect snapshot includes her.
-  const presFrame = await bobWs.waitFor((f) => f.type === 'presence' && f.online === true, 3000);
-  ok(presFrame?.from !== undefined, 'presence online broadcast', presFrame);
+  // Presence privacy: bob watches alice → snapshot says she is online.
+  bobWs.send({ type: 'watch', usernames: [alice] });
+  const presFrame = await bobWs.waitFor(
+    (f) => f.type === 'presence' && f.online === true && f.username === alice,
+    3000,
+  );
+  ok(presFrame?.from !== undefined, 'presence snapshot for watcher', presFrame);
 
   // Sender retries while the recipient is live → forwarded now.
   aliceWs.send({ type: 'send', to: bob, envelope: env1, id: id1 });
@@ -353,7 +357,7 @@ async function main() {
 
   // ---- stories --------------------------------------------------------------
   console.log('stories');
-  const st = await http('POST', '/stories', { kind: 'text', text: 'hi story', visibility: 'friends', visible_to: [bob] }, t1);
+  const st = await http('POST', '/stories', { kind: 'text', text: '', visibility: 'friends', visible_to: [bob], key_envelope: 'e2eeg1.smoke-sealed' }, t1);
   ok(st.status === 201 && st.json?.story?.id, 'create text story', st.json);
   const storyId = st.json.story.id as string;
   const feed = await http('GET', '/stories/feed', undefined, t2);
@@ -394,34 +398,53 @@ async function main() {
   ok(c0.status === 200 && c0.json?.status === 'chunk_received', 'chunk 0', c0.json);
   const c1 = await up(1, 2, part2);
   ok(c1.status === 200 && c1.json?.media_id && c1.json?.size_bytes === 8, 'last chunk assembles', c1.json);
+  // Zero-storage chat media (v2.3.0): no download endpoint exists.
   const dlRes = await fetch(`${BASE}/media/${c1.json.media_id}`, { headers: { authorization: `Bearer ${t2}` } });
-  const dlBytes = new Uint8Array(await dlRes.arrayBuffer());
-  ok(dlRes.status === 200 && dlBytes.length === 8 && dlBytes[0] === 1 && dlBytes[7] === 8, 'download media', dlBytes);
-  const dlAgain = await fetch(`${BASE}/media/${c1.json.media_id}`, { headers: { authorization: `Bearer ${t2}` } });
-  ok(dlAgain.status === 200, 'media re-downloadable', dlAgain.status);
+  ok(dlRes.status === 404, 'no stored-media download', dlRes.status);
+
+  // Live relay: alice streams ciphertext chunks, bob receives,
+  // bob acks saved-locally, alice gets the ack. Nothing stored.
+  const relayMid = mid('media1');
+  aliceWs.send({ type: 'media_start', to: bob, mid: relayMid, kind: 'image', size: 8 });
+  const started = await aliceWs.waitFor((f) => f.type === 'media_started' || f.type === 'media_pending');
+  ok(started?.type === 'media_started', 'media relay started', started);
+  const bobStart = await bobWs.waitFor((f) => f.type === 'media_start' && f.mid === relayMid);
+  ok(bobStart?.kind === 'image' && bobStart?.size === 8, 'recipient sees media_start', bobStart);
+  aliceWs.ws.send(Buffer.from([1, 2, 3, 4, 5]));
+  aliceWs.ws.send(Buffer.from([6, 7, 8]));
+  aliceWs.send({ type: 'media_end', mid: relayMid });
+  const ended = await aliceWs.waitFor((f) => f.type === 'media_ended' || f.type === 'media_pending');
+  ok(ended?.type === 'media_ended', 'media relay ended', ended);
+  const bobEnd = await bobWs.waitFor((f) => f.type === 'media_end' && f.mid === relayMid);
+  ok(bobEnd !== null, 'recipient sees media_end', bobEnd);
+  bobWs.send({ type: 'media_ack', to: alice, mid: relayMid });
+  const ack = await aliceWs.waitFor((f) => f.type === 'media_ack' && f.mid === relayMid);
+  ok(ack?.by === bob, 'media_ack reaches sender', ack);
 
   // ---- share: create/join/info/relay/revoke ---------------------------------
   console.log('share relay');
-  const sh = await http('POST', '/share/create', { viewer_username: '', kind: 'screen' }, t1);
+  const shareHash = '418e936383325d6d02838307e31851400face437b80284ffe4da56868d159e61'; // SHA-256('smoke-share-pass') — blind token only
+  const sh = await http('POST', '/share/create', { viewer_username: '', kind: 'screen', password_hash: shareHash }, t1);
   ok(sh.status === 200 && sh.json?.room_id && sh.json?.viewer_username === '*', 'share create (open link)', sh.json);
   const roomId = sh.json.room_id as string;
-  const sharePassword = sh.json.password as string; // generated when no password_hash sent
-  const sj = await http('POST', '/share/join', { room_id: roomId, password: sharePassword }, t2);
+  const sj = await http('POST', '/share/join', { room_id: roomId, password_hash: shareHash }, t2);
   ok(sj.status === 200 && sj.json?.host_username === alice, 'share join', sj.json);
 
-  const info = await http('GET', `/share/info?room=${roomId}&pwd=${encodeURIComponent(sharePassword)}`);
+  const infoRes = await fetch(`${BASE}/share/info?room=${roomId}`, { headers: { 'x-share-token': shareHash } });
+  const info = { status: infoRes.status, json: await infoRes.json() as any };
   ok(info.status === 200 && info.json?.kind === 'screen', 'share info (page link)', info.json);
-  const infoBad = await http('GET', `/share/info?room=${roomId}&pwd=wrongwrong`);
+  const infoBadRes = await fetch(`${BASE}/share/info?room=${roomId}`, { headers: { 'x-share-token': '0'.repeat(64) } });
+  const infoBad = { status: infoBadRes.status, json: await infoBadRes.json().catch(() => null) as any };
   ok(infoBad.status === 404 || infoBad.status === 401, 'share info wrong password refused', infoBad.json);
 
   // Relay: host + viewer.
   const hostRelay = await openWs(`${WS_BASE}/relay/share?token=${encodeURIComponent(t1)}`);
-  hostRelay.send({ type: 'host', room_id: roomId, password: sharePassword });
+  hostRelay.send({ type: 'host', room_id: roomId, password_hash: shareHash });
   const hostReady = await hostRelay.waitFor((f) => f.type === 'ready' || f.type === 'error');
   ok(hostReady?.type === 'ready' && hostReady?.role === 'host', 'relay host ready', hostReady);
 
   const viewerRelay = await openWs(`${WS_BASE}/relay/share?token=${encodeURIComponent(t2)}`);
-  viewerRelay.send({ type: 'join', room_id: roomId, password: sharePassword });
+  viewerRelay.send({ type: 'join', room_id: roomId, password_hash: shareHash });
   const viewerReady = await viewerRelay.waitFor((f) => f.type === 'ready' || f.type === 'error');
   ok(viewerReady?.type === 'ready' && viewerReady?.role === 'viewer', 'relay viewer ready', viewerReady);
   const peerJoined = await hostRelay.waitFor((f) => f.type === 'peer-joined');
@@ -521,19 +544,20 @@ async function main() {
 
   // ---- avatar ---------------------------------------------------------------
   console.log('avatar');
-  const png = new Uint8Array([
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52,
-  ]);
+  // Encrypted avatar only (TPE1 magic + ciphertext bytes).
+  const png = new Uint8Array([0x54, 0x50, 0x45, 0x31, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
   const av = await fetch(`${BASE}/users/me/avatar`, {
     method: 'POST',
-    headers: { 'content-type': 'image/png', authorization: `Bearer ${t1}` },
+    headers: { 'content-type': 'application/octet-stream', authorization: `Bearer ${t1}` },
     body: png,
   });
   const avJson = (await av.json()) as any;
   ok(av.status === 200 && avJson?.has_avatar === true, 'upload avatar', avJson);
-  const avGet = await fetch(`${BASE}/users/${newAlice}/avatar`);
+  const avGet = await fetch(`${BASE}/users/${newAlice}/avatar`, { headers: { authorization: `Bearer ${t2}` } });
   const avBytes = new Uint8Array(await avGet.arrayBuffer());
-  ok(avGet.status === 200 && avBytes[0] === 0x89, 'fetch avatar', avGet.status);
+  ok(avGet.status === 200 && avBytes[0] === 0x54, 'fetch avatar (authed)', avGet.status);
+  const avAnon = await fetch(`${BASE}/users/${newAlice}/avatar`);
+  ok(avAnon.status === 401, 'avatar refused without login', avAnon.status);
   const avDel = await http('DELETE', '/users/me/avatar', undefined, t1);
   ok(avDel.json?.has_avatar === false, 'delete avatar', avDel.json);
 

@@ -35,9 +35,9 @@ import { ApiError } from '../errors';
 import * as db from '../db';
 import type { StoryRow } from '../db';
 import { param, json, requireAuth } from './handlers';
+import { storeDelete, storeGet, storePut } from '../durable/media-store';
 
 const STORY_TTL_SECS = 24 * 60 * 60;
-const STORY_TEXT_MAX_CHARS = 200;
 const KEY_ENVELOPE_MAX = 200_000;
 
 /** story_json — identical field set to the Rust handler. */
@@ -81,13 +81,13 @@ async function purgeStory(c: Context, story: StoryRow): Promise<void> {
   await db.deleteStoryRows(c.env.DB, story.id);
   if (story.media_path) {
     try {
-      await c.env.MEDIA.delete(story.media_path);
+      await storeDelete(c.env, story.media_path);
     } catch {
       /* best effort */
     }
   }
   try {
-    await c.env.MEDIA.delete(`stories/${story.id}_thumb.bin`);
+    await storeDelete(c.env, `stories/${story.id}_thumb.bin`);
   } catch {
     /* best effort */
   }
@@ -138,12 +138,16 @@ export async function createStory(c: Context): Promise<Response> {
   if (keyEnvelope !== null && keyEnvelope.length > KEY_ENVELOPE_MAX) {
     throw ApiError.badRequest('key_envelope too large');
   }
-  if (kind === 'text' && keyEnvelope === null) {
-    if (text === '' || [...text].length > STORY_TEXT_MAX_CHARS) {
-      throw ApiError.badRequest('text stories need 1..=200 characters');
-    }
+  // Fail closed (v2.2.1): every story must carry its sealed
+  // e2eeg1 key envelope (text + media key inside). A story
+  // without one would store readable text/media on the server,
+  // so it is refused. The stored text column stays empty.
+  if (keyEnvelope === null || !keyEnvelope.startsWith('e2eeg1.')) {
+    throw ApiError.badRequest(
+      'stories must be end-to-end encrypted — a sealed key_envelope is required',
+    );
   }
-  if (keyEnvelope !== null) text = '';
+  text = '';
   if (kind !== 'text' && !req.media_id) {
     throw ApiError.badRequest('photo/video stories need a media_id from POST /media/upload');
   }
@@ -199,16 +203,14 @@ export async function createStory(c: Context): Promise<Response> {
     if (mediaKind !== want) {
       throw ApiError.badRequest(`media kind ${mediaKind} does not match story kind ${kind}`);
     }
-    const src = await c.env.MEDIA.get(`media/${mediaId}.bin`);
+    const src = await storeGet(c.env, `media/${mediaId}.bin`);
     if (!src) throw ApiError.badRequest('uploaded media file is gone');
-    const bytes = await src.arrayBuffer();
+    const bytes = src;
     // No photo derivatives on Workers (no image crate): store
     // the bytes as-is; /thumb answers 404 and the app fetches
     // the full media instead.
-    await c.env.MEDIA.put(`stories/${storyId}.bin`, bytes, {
-      httpMetadata: { contentType: 'application/octet-stream' },
-    });
-    await c.env.MEDIA.delete(`media/${mediaId}.bin`);
+    await storePut(c.env, `stories/${storyId}.bin`, bytes);
+    await storeDelete(c.env, `media/${mediaId}.bin`);
     await db.deleteMedia(c.env.DB, mediaId);
   }
 
@@ -305,10 +307,10 @@ export async function getStoryMedia(c: Context): Promise<Response> {
   const story = await loadLiveStory(c, storyId);
   await requireVisible(c, story, userId);
   if (story.media_path === null) throw ApiError.notFound('text stories have no media');
-  const obj = await c.env.MEDIA.get(story.media_path);
+  const obj = await storeGet(c.env, story.media_path);
   if (!obj) throw ApiError.notFound('story media file is gone');
   const contentType = storyContentType(story.kind);
-  const bytes = await obj.arrayBuffer();
+  const bytes = obj;
   const total = bytes.byteLength;
 
   // Range support (v1.1.8): the app's story downloader resumes
@@ -365,9 +367,9 @@ export async function getStoryThumb(c: Context): Promise<Response> {
   const story = await loadLiveStory(c, storyId);
   await requireVisible(c, story, userId);
   if (story.media_path === null) throw ApiError.notFound('text stories have no media');
-  const obj = await c.env.MEDIA.get(`stories/${storyId}_thumb.bin`);
+  const obj = await storeGet(c.env, `stories/${storyId}_thumb.bin`);
   if (!obj) throw ApiError.notFound('this story has no thumbnail');
-  return new Response(await obj.arrayBuffer(), {
+  return new Response(obj, {
     status: 200,
     headers: { 'content-type': 'image/jpeg' },
   });
@@ -384,13 +386,13 @@ export async function deleteStory(c: Context): Promise<Response> {
   const mediaPath = await db.deleteStoryRows(c.env.DB, storyId);
   if (mediaPath) {
     try {
-      await c.env.MEDIA.delete(mediaPath);
+      await storeDelete(c.env, mediaPath);
     } catch {
       /* best effort */
     }
   }
   try {
-    await c.env.MEDIA.delete(`stories/${storyId}_thumb.bin`);
+    await storeDelete(c.env, `stories/${storyId}_thumb.bin`);
   } catch {
     /* best effort */
   }

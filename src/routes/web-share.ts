@@ -78,7 +78,10 @@ export async function shareInfo(c: Context): Promise<Response> {
   // Blind auth: the viewer sends SHA-256(password) in a header
   // so the password itself never appears in a URL or server log.
   const token = c.req.raw.headers.get('x-share-token');
-  const password = url.searchParams.get('pwd') ?? url.searchParams.get('p') ?? '';
+  // Blind token only (v2.2.1): legacy ?pwd=/?p= raw passwords in
+  // the URL are no longer accepted — the password stays in the
+  // link fragment and in the viewer's browser, never on the wire.
+  const password = '';
   await rateLimit(c.env, `share-info:${room}`, 30, 600, 'share-link checks');
 
   const info = await lookupShare(c, room, token, password);

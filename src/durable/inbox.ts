@@ -62,7 +62,21 @@ interface OutMedia {
   toUserId: string;
   toDeviceId: string;
   mid: string;
+  kind: string;
+  /** Declared ciphertext size; relay aborts past the kind limit. */
+  size: number;
+  sentBytes: number;
 }
+
+/** Zero-storage chat-media size caps (ciphertext bytes). */
+const MEDIA_KIND_LIMITS: Record<string, number> = {
+  image: 16 * 1024 * 1024,
+  voice: 16 * 1024 * 1024,
+  audio: 16 * 1024 * 1024,
+  video: 100 * 1024 * 1024,
+  document: 100 * 1024 * 1024,
+  file: 100 * 1024 * 1024,
+};
 
 interface SocketEntry {
   connId: string;
@@ -676,6 +690,9 @@ export class Inbox extends DurableObject<Env> {
         case 'typing':
           await this.onTyping(deviceId, value);
           break;
+        case 'watch':
+          await this.onWatch(value);
+          break;
         case 'signal':
           await this.onSignal(deviceId, value);
           break;
@@ -685,6 +702,10 @@ export class Inbox extends DurableObject<Env> {
         case 'media_end':
           await this.onMediaEnd(deviceId, value);
           break;
+        case 'media_ack':
+        case 'media_nack':
+          await this.onMediaAck(value, msgType);
+          break;
         default:
           this.replyTo(deviceId, { type: 'error', message: 'unknown frame type' });
       }
@@ -692,6 +713,41 @@ export class Inbox extends DurableObject<Env> {
       // Rust logs bad frames and stays silent on the wire.
       if (isApiError(e)) console.warn(`bad websocket frame: ${e.message}`);
       else console.warn('bad websocket frame', e);
+    }
+  }
+
+  /**
+   * `watch` frame: {usernames: [...]} — the client's contact
+   * list. Replaces the stored watcher list and answers with a
+   * presence snapshot for those contacts who are online now.
+   * Capped so one client cannot watch the whole directory.
+   */
+  private async onWatch(value: Record<string, unknown>): Promise<void> {
+    const names = Array.isArray(value.usernames)
+      ? value.usernames.filter((n): n is string => typeof n === 'string').slice(0, 500)
+      : [];
+    const targetIds: string[] = [];
+    for (const name of names) {
+      const user = await db.getUserByUsername(this.env.DB, name.trim().toLowerCase());
+      if (user && user.id !== this.userId && !targetIds.includes(user.id)) {
+        targetIds.push(user.id);
+      }
+    }
+    await db.setPresenceWatchers(this.env.DB, this.userId, targetIds);
+    const online = new Set((await db.presenceList(this.env.DB)).map((r) => r.user_id));
+    for (const targetId of targetIds) {
+      if (!online.has(targetId)) continue;
+      const username = await this.usernameOf(targetId);
+      if (!username) continue;
+      this.sendToAllSync(
+        JSON.stringify({
+          type: 'presence',
+          from: targetId,
+          username,
+          online: true,
+          last_seen_at: null,
+        }),
+      );
     }
   }
 
@@ -1050,6 +1106,11 @@ export class Inbox extends DurableObject<Env> {
     }
     const kind = typeof value.kind === 'string' ? value.kind : '';
     const size = typeof value.size === 'number' && value.size > 0 ? value.size : 0;
+    const limit = MEDIA_KIND_LIMITS[kind];
+    if (limit === undefined || size === 0 || size > limit) {
+      this.replyTo(deviceId, { type: 'media_error', mid, message: 'invalid media kind or size' });
+      return;
+    }
     const name = typeof value.name === 'string' ? value.name.slice(0, 256) : '';
     const fromUsername = (await this.usernameOf(this.userId)) ?? '';
     const frame: Record<string, unknown> = {
@@ -1065,7 +1126,7 @@ export class Inbox extends DurableObject<Env> {
     const live = await this.deliverTo(toUser.id, toDeviceId, frame);
     const entry = this.ensureRegistry().get(deviceId);
     if (live && entry && !entry.removed) {
-      const session: OutMedia = { toUserId: toUser.id, toDeviceId, mid };
+      const session: OutMedia = { toUserId: toUser.id, toDeviceId, mid, kind, size, sentBytes: 0 };
       entry.outMedia = session;
       // Mirror into the attachment so a hibernation mid-transfer
       // rebuilds the routing state (survives DO eviction).
@@ -1100,6 +1161,24 @@ export class Inbox extends DurableObject<Env> {
     else this.replyTo(deviceId, { type: 'media_pending', mid: session.mid });
   }
 
+  /**
+   * Recipient confirmation: media_ack {to, mid} means "the file
+   * is saved on my device" — forwarded live to the sender, whose
+   * outbox may now drop its copy. media_nack means "send again".
+   * Nothing is recorded server-side.
+   */
+  private async onMediaAck(value: Record<string, unknown>, kind: string): Promise<void> {
+    const toUsername = typeof value.to === 'string' ? value.to : '';
+    const mid = typeof value.mid === 'string' ? value.mid : '';
+    if (!toUsername || !mid) return;
+    const toUser = await db.getUserByUsername(this.env.DB, toUsername);
+    if (!toUser) return;
+    const byUsername = (await this.usernameOf(this.userId)) ?? '';
+    await this.rpc(toUser.id, '/sendToAll', {
+      frame: JSON.stringify({ type: kind, mid, from: this.userId, by: byUsername }),
+    });
+  }
+
   /** One incoming binary frame while a relay session is open:
    *  forward it, never store it. Recipient death mid-transfer →
    *  media_pending so the sender restarts the whole file. */
@@ -1111,6 +1190,12 @@ export class Inbox extends DurableObject<Env> {
       return;
     }
     const session = entry.outMedia;
+    session.sentBytes += bytes.byteLength;
+    if (session.sentBytes > session.size) {
+      this.clearOutMedia(entry);
+      this.replyTo(deviceId, { type: 'media_error', mid: session.mid, message: 'media larger than declared size' });
+      return;
+    }
     const live = await this.deliverBinary(session.toUserId, session.toDeviceId, bytes);
     if (!live) {
       this.clearOutMedia(entry);
@@ -1214,7 +1299,13 @@ export class Inbox extends DurableObject<Env> {
       online,
       last_seen_at: lastSeenAt,
     });
-    const rows = await db.presenceList(this.env.DB);
+    // Presence privacy (v2.2.1): only watchers who named this
+    // user as a contact (plus the user themself) — never every
+    // online account.
+    const watcherIds = await db.presenceWatchersOf(this.env.DB, this.userId);
+    const rows = [...new Set([this.userId, ...watcherIds])].map((user_id) => ({
+      user_id,
+    }));
     // Awaited (so a connect/disconnect pair reaches peers in
     // order) but PARALLEL per peer: one slow or dead peer must
     // never delay this connection's own flush — each rpc already

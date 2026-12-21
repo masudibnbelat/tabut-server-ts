@@ -1,11 +1,11 @@
-// Daily encrypted D1 → R2 snapshot (Cloudflare-only replacement
+// Daily encrypted D1 → MediaStore snapshot (Cloudflare-only replacement
 // for the Rust server's hourly encrypted GitHub backup — the
 // port may not use any service outside Cloudflare).
 //
 // Cron: "0 3 * * *" (see wrangler.jsonc) → runBackup() from the
 // scheduled handler. Reads every table, serialises to JSON,
 // encrypts with AES-256-GCM under the BACKUP_KEY secret and puts
-// `backups/d1-<ISO timestamp>.enc` in the R2 bucket, keeping the
+// `backups/d1-<ISO timestamp>.enc` in MediaStore, keeping the
 // newest 7 snapshots. Without BACKUP_KEY the run is skipped
 // (warned, never fails the cron).
 //
@@ -13,11 +13,11 @@
 // JSON; import it into a fresh D1 with any normal tooling.
 
 import type { Env } from './env';
+import { storeDelete, storeList, storePut } from './durable/media-store';
 
-/** Every table in migrations/0001 + 0002 — keep in sync. */
+/** Every live table after migrations/0001..0003 — keep in sync. */
 const TABLES = [
   'users',
-  'envelopes',
   'missed_calls',
   'media',
   'recovery_requests',
@@ -29,20 +29,18 @@ const TABLES = [
   'prekeys',
   'devices',
   'device_prekeys',
-  'pending_device_envelopes',
   'pending_links',
   'stories',
   'story_visible_to',
   'story_views',
-  'sent_envelopes',
-  'delivery_receipts',
   'fcm_tokens',
   'share_sessions',
   'online_users',
+  'presence_watchers',
   'share_viewers',
 ];
 
-/** Snapshots kept in R2 (daily → one week). */
+/** Snapshots kept in MediaStore (daily → one week). */
 const KEEP = 7;
 
 function hexToBytes32(hex: string): Uint8Array | null {
@@ -95,11 +93,10 @@ export async function runBackup(env: Env): Promise<void> {
 
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const name = `backups/d1-${stamp}.enc`;
-  await env.MEDIA.put(name, blob);
+  await storePut(env, name, blob);
   console.log(`backup ok: ${rows} rows → ${name} (${blob.length} bytes)`);
 
   // Keep the newest KEEP snapshots (ISO names sort lexicographically).
-  const listed = await env.MEDIA.list({ prefix: 'backups/' });
-  const keys = listed.objects.map((o) => o.key).sort().reverse();
-  for (const k of keys.slice(KEEP)) await env.MEDIA.delete(k);
+  const keys = (await storeList(env, 'backups/')).sort().reverse();
+  for (const k of keys.slice(KEEP)) await storeDelete(env, k);
 }

@@ -28,7 +28,6 @@ import * as db from '../db';
 import {
   hashSecret,
   randomToken,
-  shareAuthToken,
   validateUsername,
   verifyShare,
 } from '../auth';
@@ -41,7 +40,6 @@ import type { Env } from '../env';
 /// (janitor) and with revoke.
 const SHARE_TTL_SECS = 10 * 365 * 24 * 60 * 60; // 10 years
 const ROOM_ID_LEN = 12;
-const PASSWORD_LEN = 8;
 
 interface CreateShareReq {
   viewer_username: string;
@@ -73,24 +71,18 @@ export async function createShare(c: Context): Promise<Response> {
     }
   }
 
-  // Blind auth: new clients send only the SHA-256 token; the
-  // server stores Argon2(token) and can neither recover the
-  // password nor derive the E2E key. Old clients omit the token:
-  // the server generates a password (returned once) and stores
-  // Argon2(sha256(password)) the same way — both verify through
-  // verifyShare.
+  // Blind auth, mandatory (v2.2.1): the client sends only the
+  // SHA-256 token; the server stores a hash of it and can
+  // neither recover the password nor derive the E2E frame key.
+  // The old fallback (server generates and therefore KNOWS the
+  // password) is removed — a server that knows the password
+  // could decrypt the share.
   const token = (req.password_hash ?? '').trim();
-  let password = '';
-  let passwordHash: string;
-  if (token !== '') {
-    if (token.length !== 64 || !/^[0-9a-fA-F]{64}$/.test(token)) {
-      throw ApiError.badRequest('password_hash must be a SHA-256 hex token');
-    }
-    passwordHash = await hashSecret(token);
-  } else {
-    password = randomToken(PASSWORD_LEN);
-    passwordHash = await hashSecret(await shareAuthToken(password));
+  if (token.length !== 64 || !/^[0-9a-fA-F]{64}$/.test(token)) {
+    throw ApiError.badRequest('password_hash must be a SHA-256 hex token');
   }
+  const password = '';
+  const passwordHash = await hashSecret(token);
 
   const roomId = randomToken(ROOM_ID_LEN);
   const now = db.now();
@@ -108,7 +100,7 @@ export async function createShare(c: Context): Promise<Response> {
   console.log(`share session created ${roomId} kind=${kind}`);
   return Response.json({
     room_id: roomId,
-    password,
+    password, // always '' — the password never reaches the server
     kind,
     viewer_username: viewerUsername,
     expires_at: expiresAt,

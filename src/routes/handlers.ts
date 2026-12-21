@@ -22,6 +22,8 @@ import {
 import { clientIp, rateLimit } from '../ratelimit';
 import { isConfigured } from '../fcm';
 import { VERSION } from '../env';
+import type { Env } from '../env';
+import { storeDelete, storeGet, storePut } from '../durable/media-store';
 import { settleLoginRecovery } from './recovery';
 
 const RELEASE_CACHE_TTL_MS = 300 * 1000;
@@ -258,6 +260,7 @@ export async function login(c: Context): Promise<Response> {
 // ---------------------------------------------------------------------------
 
 export async function userExists(c: Context): Promise<Response> {
+  await requireAuth(c); // v2.2.1: no username probing without an account
   await rateLimit(
     c.env,
     `${clientIp(c.req.raw.headers)}:exists`,
@@ -271,6 +274,7 @@ export async function userExists(c: Context): Promise<Response> {
 }
 
 export async function publicKey(c: Context): Promise<Response> {
+  await requireAuth(c);
   await rateLimit(
     c.env,
     `${clientIp(c.req.raw.headers)}:pubkey`,
@@ -289,11 +293,12 @@ export async function publicKey(c: Context): Promise<Response> {
 }
 
 // ---------------------------------------------------------------------------
-// Profile: public display name + avatar. Anyone can READ; only
-// the owner (Bearer token) can change their own.
+// Profile: display name + has_avatar. Logged-in users only
+// (v2.2.1); only the owner can change their own.
 // ---------------------------------------------------------------------------
 
 export async function getProfile(c: Context): Promise<Response> {
+  await requireAuth(c);
   await rateLimit(
     c.env,
     `${clientIp(c.req.raw.headers)}:profile`,
@@ -311,8 +316,11 @@ export async function getProfile(c: Context): Promise<Response> {
   });
 }
 
-/** Presence (v0.6.10): online + last-seen, public like profile. */
+/** Presence: online + last-seen, logged-in users only (v2.2.1 —
+ * was public, so anyone who knew a username could watch when
+ * that person is online). */
 export async function getPresence(c: Context): Promise<Response> {
+  await requireAuth(c);
   await rateLimit(
     c.env,
     `${clientIp(c.req.raw.headers)}:presence`,
@@ -381,17 +389,20 @@ export async function setUsername(c: Context): Promise<Response> {
 }
 
 // ---------------------------------------------------------------------------
-// Avatars — small on purpose: JPEG/PNG/WebP ≤512 KB, stored at
-// avatars/<user_id>.<ext>, served publicly. Encrypted photos
-// (app 2.3.0) arrive as application/octet-stream with the "TPE1"
-// magic and are stored as .tpe — the server never sees the photo.
+// Avatars — encrypted only (v2.2.1, fail closed): the app sends
+// application/octet-stream with the "TPE1" magic, stored as
+// avatars/<user_id>.tpe, and the key travels over the E2EE
+// message path — the server never sees the photo. Plaintext
+// JPEG/PNG/WebP uploads are REFUSED, and reading an avatar needs
+// a login, so only Tabut users can fetch even the ciphertext.
 // ---------------------------------------------------------------------------
 
 export const AVATAR_MAX_BYTES = 512 * 1024;
 
 export function imageExtForUpload(contentType: string, body: Uint8Array): string {
-  // Encrypted photos carry their own magic — checked before any
-  // image sniffing.
+  // Encrypted photos only (TPE1 magic). A plaintext image here
+  // would be readable by the server and by anyone who fetched
+  // it, so it is refused rather than stored.
   const isEncrypted =
     contentType === 'application/octet-stream' &&
     body.length >= 4 &&
@@ -399,67 +410,26 @@ export function imageExtForUpload(contentType: string, body: Uint8Array): string
     body[1] === 0x50 &&
     body[2] === 0x45 &&
     body[3] === 0x31; // TPE1
-  if (isEncrypted) {
-    if (body.length > AVATAR_MAX_BYTES) {
-      throw ApiError.badRequest('photo too large (max 512 KB)');
-    }
-    return 'tpe';
-  }
-  let ext: string;
-  switch (contentType) {
-    case 'image/jpeg':
-      ext = 'jpg';
-      break;
-    case 'image/png':
-      ext = 'png';
-      break;
-    case 'image/webp':
-      ext = 'webp';
-      break;
-    default:
-      throw ApiError.badRequest('photo must be image/jpeg, image/png or image/webp');
+  if (!isEncrypted) {
+    throw ApiError.badRequest(
+      'photo must be end-to-end encrypted (TPE1) — plaintext photos are not stored',
+    );
   }
   if (body.length > AVATAR_MAX_BYTES) {
     throw ApiError.badRequest('photo too large (max 512 KB)');
   }
-  // Sniff the magic bytes — the header alone is not proof.
-  const isJpeg =
-    body.length >= 3 && body[0] === 0xff && body[1] === 0xd8 && body[2] === 0xff;
-  const isPng =
-    body.length >= 4 &&
-    body[0] === 0x89 &&
-    body[1] === 0x50 &&
-    body[2] === 0x4e &&
-    body[3] === 0x47;
-  const isWebp =
-    body.length >= 12 &&
-    body[0] === 0x52 &&
-    body[1] === 0x49 &&
-    body[2] === 0x46 &&
-    body[3] === 0x46 &&
-    body[8] === 0x57 &&
-    body[9] === 0x45 &&
-    body[10] === 0x42 &&
-    body[11] === 0x50;
-  if (
-    (ext === 'jpg' && !isJpeg) ||
-    (ext === 'png' && !isPng) ||
-    (ext === 'webp' && !isWebp)
-  ) {
-    throw ApiError.badRequest('not a JPEG, PNG or WebP image');
-  }
-  return ext;
+  return 'tpe';
 }
 
 function contentTypeBase(headers: Headers): string {
   return (headers.get('content-type') ?? '').split(';')[0].trim();
 }
 
-async function deleteOtherAvatarExts(env: { MEDIA: R2Bucket }, userId: string, keep: string) {
+async function deleteOtherAvatarExts(env: Env, userId: string, keep: string) {
   for (const oldExt of ['jpg', 'png', 'webp', 'tpe']) {
     if (oldExt !== keep) {
       try {
-        await env.MEDIA.delete(`avatars/${userId}.${oldExt}`);
+        await storeDelete(env, `avatars/${userId}.${oldExt}`);
       } catch {
         /* missing is fine */
       }
@@ -483,14 +453,16 @@ export async function uploadAvatar(c: Context): Promise<Response> {
     body[1] === 0x50 &&
     body[2] === 0x45 &&
     body[3] === 0x31;
-  if (contentType !== 'image/jpeg' && contentType !== 'image/png' && contentType !== 'image/webp' && !isEncrypted) {
-    throw ApiError.badRequest('avatar must be image/jpeg, image/png or image/webp');
+  if (!isEncrypted) {
+    throw ApiError.badRequest(
+      'avatar must be end-to-end encrypted (TPE1) — plaintext photos are not stored',
+    );
   }
   const ext = imageExtForUpload(contentType, body);
   if (body.length > AVATAR_MAX_BYTES) {
     throw ApiError.badRequest('avatar too large (max 512 KB)');
   }
-  await c.env.MEDIA.put(`avatars/${userId}.${ext}`, body);
+  await storePut(c.env, `avatars/${userId}.${ext}`, body);
   await deleteOtherAvatarExts(c.env, userId, ext);
   await db.setAvatarPath(c.env.DB, userId, `avatars/${userId}.${ext}`);
   await db.touchLastActive(c.env.DB, userId);
@@ -505,7 +477,7 @@ export async function deleteAvatar(c: Context): Promise<Response> {
   if (rel) {
     // A missing file is not an error — the DB flag is what matters.
     try {
-      await c.env.MEDIA.delete(rel);
+      await storeDelete(c.env, rel);
     } catch {
       /* already gone */
     }
@@ -516,12 +488,13 @@ export async function deleteAvatar(c: Context): Promise<Response> {
 }
 
 export async function getAvatar(c: Context): Promise<Response> {
+  await requireAuth(c); // ciphertext, but still users-only (v2.2.1)
   const username = param(c, 'username');
   const user = await db.getUserByUsername(c.env.DB, username);
   if (!user) throw ApiError.notFound('no such username');
   const rel = user.avatar_path;
   if (!rel) throw ApiError.notFound('no avatar');
-  const obj = await c.env.MEDIA.get(rel);
+  const obj = await storeGet(c.env, rel);
   if (!obj) {
     // The file is gone but the DB still claims an avatar — clear
     // the stale flag so has_avatar stops lying, then 404 (v0.4.0).
@@ -535,8 +508,8 @@ export async function getAvatar(c: Context): Promise<Response> {
       : rel.endsWith('.tpe')
         ? 'application/octet-stream'
         : 'image/jpeg';
-  return new Response(await obj.arrayBuffer(), {
-    headers: { 'content-type': contentType },
+  return new Response(obj, {
+    headers: { 'content-type': contentType, 'cache-control': 'no-store' },
   });
 }
 
@@ -1090,11 +1063,11 @@ export async function uploadGroupPhoto(c: Context): Promise<Response> {
   const contentType = contentTypeBase(c.req.raw.headers);
   const body = new Uint8Array(await c.req.arrayBuffer());
   const ext = imageExtForUpload(contentType, body);
-  await c.env.MEDIA.put(`group-avatars/${groupId}.${ext}`, body);
+  await storePut(c.env, `group-avatars/${groupId}.${ext}`, body);
   for (const oldExt of ['jpg', 'png', 'webp', 'tpe']) {
     if (oldExt !== ext) {
       try {
-        await c.env.MEDIA.delete(`group-avatars/${groupId}.${oldExt}`);
+        await storeDelete(c.env, `group-avatars/${groupId}.${oldExt}`);
       } catch {
         /* missing is fine */
       }
@@ -1116,7 +1089,7 @@ export async function deleteGroupPhoto(c: Context): Promise<Response> {
   await db.touchLastActive(c.env.DB, userId);
   if (oldPath) {
     try {
-      await c.env.MEDIA.delete(oldPath);
+      await storeDelete(c.env, oldPath);
     } catch {
       /* already gone */
     }
@@ -1137,10 +1110,12 @@ export async function deleteGroupPhoto(c: Context): Promise<Response> {
 }
 
 export async function getGroupPhoto(c: Context): Promise<Response> {
+  const userId = await requireAuth(c);
   const groupId = param(c, 'id');
+  await requireGroupMember(c, groupId, userId); // members only (v2.2.1)
   const photo = await db.getGroupPhoto(c.env.DB, groupId);
   if (!photo) throw ApiError.notFound('no group photo');
-  const obj = await c.env.MEDIA.get(photo.path);
+  const obj = await storeGet(c.env, photo.path);
   if (!obj) {
     // The file is gone but the DB still claims a photo — clear
     // the stale flag, then 404 honestly (same as get_avatar).
@@ -1155,8 +1130,8 @@ export async function getGroupPhoto(c: Context): Promise<Response> {
       : rel.endsWith('.tpe')
         ? 'application/octet-stream'
         : 'image/jpeg';
-  return new Response(await obj.arrayBuffer(), {
-    headers: { 'content-type': contentType },
+  return new Response(obj, {
+    headers: { 'content-type': contentType, 'cache-control': 'no-store' },
   });
 }
 
@@ -1312,7 +1287,14 @@ export async function requireAuth(c: Context): Promise<string> {
   const auth = headers.get('authorization');
   const bearer =
     auth && auth.startsWith('Bearer ') ? auth.slice('Bearer '.length).trim() : null;
-  const token = bearer ?? new URL(c.req.url).searchParams.get('token');
+  // ?token= is accepted ONLY for media downloads (video players
+  // cannot set headers). Everywhere else the token must ride the
+  // Authorization header, so it stays out of URLs and logs.
+  const url = new URL(c.req.url);
+  const queryToken = url.pathname.startsWith('/media/')
+    ? url.searchParams.get('token')
+    : null;
+  const token = bearer ?? queryToken;
   if (!token) throw ApiError.unauthorized('missing token — log in first');
   return verifyToken(c.env.TOKEN_SECRET, token);
 }

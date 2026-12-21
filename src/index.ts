@@ -53,12 +53,31 @@ async function fastPath(request: Request, env: Env): Promise<Response | null> {
 app.use(
   '*',
   cors({
-    origin: '*',
+    // Bearer-token API (no cookies), so '*' is not a credential
+    // leak; set ALLOWED_ORIGINS in wrangler.jsonc vars to pin
+    // browser access to your web client's origin(s).
+    origin: (origin, c) => {
+      const allowed = (c.env.ALLOWED_ORIGINS ?? '')
+        .split(',')
+        .map((o: string) => o.trim())
+        .filter(Boolean);
+      if (allowed.length === 0) return '*';
+      return allowed.includes(origin) ? origin : allowed[0];
+    },
     allowMethods: ['GET', 'POST', 'DELETE', 'PUT', 'PATCH', 'OPTIONS'],
     allowHeaders: ['*'],
     exposeHeaders: ['*'],
   }),
 );
+
+// Nothing this server returns should be sniffed, framed, or
+// cached by intermediaries.
+app.use('*', async (c, next) => {
+  await next();
+  c.header('x-content-type-options', 'nosniff');
+  c.header('referrer-policy', 'no-referrer');
+  c.header('x-frame-options', 'DENY');
+});
 
 app.onError((err, c) => {
   if (err instanceof ApiError) return err.json();
@@ -174,14 +193,14 @@ app.get('/relay/share', (c) => relayShare(c));
 app.get('/share/info', (c) => webShare.shareInfo(c));
 app.get('/share/:roomId', (c) => webShare.sharePage(c));
 
-// ---- Calls (LiveKit token minting, self-hosted) -----------------------------
+// ---- Calls (WebRTC ICE credentials) -------------------------------------
 
 app.post('/calls/turn', (c) => calls.turnIce(c));
 
 // ---- Media ------------------------------------------------------------------
 
 app.post('/media/upload', (c) => media.uploadChunk(c));
-app.get('/media/:id', (c) => media.download(c));
+// No GET /media/:id — chat media is zero-storage live relay (v2.3.0).
 
 // ---- WebSocket --------------------------------------------------------------
 //
@@ -249,7 +268,7 @@ export default {
     return app.fetch(request, env, ctx);
   },
   scheduled: async (event: ScheduledController, env: Env, ctx: ExecutionContext) => {
-    // Hourly janitor vs. the daily encrypted D1 → R2 snapshot
+    // Hourly janitor vs. the daily encrypted D1 → MediaStore snapshot
     // (separate cron entries in wrangler.jsonc → separate
     // invocations, so neither eats the other's Free-plan CPU).
     const job =
@@ -265,3 +284,4 @@ export default {
 export { Inbox } from './durable/inbox';
 export { ShareHub, ShareRoom } from './durable/share-room';
 export { RateLimit } from './ratelimit';
+export { MediaStore } from './durable/media-store';

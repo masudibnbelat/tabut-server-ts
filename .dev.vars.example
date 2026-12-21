@@ -8,7 +8,7 @@ TOKEN_SECRET=replace-me-with-64-hex-chars
 # TURN_KEY_ID=
 # TURN_KEY_API_TOKEN=
 
-# Optional — daily encrypted D1 → R2 backup (AES-256 key,64 hex)
+# Optional — daily encrypted D1 → MediaStore backup (AES-256 key,64 hex)
 # BACKUP_KEY=
 
 # Optional — Firebase Cloud Messaging (push nudges)

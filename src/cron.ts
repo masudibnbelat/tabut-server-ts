@@ -2,7 +2,7 @@
 // tokio loop in main.rs:
 //
 //   1. cleanup_stale: missed calls older than 7 days + orphaned
-//      media rows → their R2 objects (zero-storage: no messages).
+//      media rows → their stored objects (zero-storage: no messages).
 //   2. delete_inactive_users: accounts silent for 30+ days,
 //      cascading to everything they own → media + avatar objects.
 //   3. delete_expired_stories: stories past expires_at (rows +
@@ -11,15 +11,16 @@
 //      whose host account is gone (+ their share_viewers rows).
 //
 // The Rust loop also wrote an encrypted GitHub backup every hour;
-// the Workers port has no ephemeral disk to back up (D1 + R2 are
+// the Workers port has no ephemeral disk to back up (D1 + MediaStore are
 // already durable), so that step is intentionally absent.
 
 import type { Env } from './env';
 import * as db from './db';
+import { storeDelete } from './durable/media-store';
 
 async function safeDelete(env: Env, key: string): Promise<void> {
   try {
-    await env.MEDIA.delete(key);
+    await storeDelete(env, key);
   } catch {
     /* best effort — a missing object is already gone */
   }

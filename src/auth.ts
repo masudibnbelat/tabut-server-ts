@@ -172,24 +172,19 @@ export async function shareAuthToken(password: string): Promise<string> {
 }
 
 /**
- * Verify a share credential against the stored hash. Accepts the
- * blind token (new clients) or the raw password (old clients).
+ * Verify a share credential against the stored hash. Blind
+ * token only (v2.2.1): the raw password is never accepted, so
+ * it never reaches the server in any frame or request — the
+ * server cannot derive the share's E2E frame key.
  */
 export async function verifyShare(
   token: string | null | undefined,
-  password: string | null | undefined,
+  _password: string | null | undefined,
   storedHash: string,
 ): Promise<boolean> {
   const t = token?.trim();
-  if (t) {
-    if (await verifySecret(t, storedHash)) return true;
-  }
-  const pw = password?.trim();
-  if (pw) {
-    if (await verifySecret(await shareAuthToken(pw), storedHash)) return true;
-    if (await verifySecret(pw, storedHash)) return true; // legacy sessions
-  }
-  return false;
+  if (!t) return false;
+  return verifySecret(t, storedHash);
 }
 
 // ---------------------------------------------------------------------------

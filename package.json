@@ -1,6 +1,6 @@
 {
   "name": "tabut-server",
-  "version": "2.1.0",
+  "version": "2.3.0",
   "private": true,
   "type": "module",
   "description": "Tabut server — Hono/Cloudflare Workers relay only. Never stores plaintext messages.",

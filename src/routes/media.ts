@@ -11,22 +11,52 @@
 //      "size_bytes":1234,"url":"/media/<id>"}
 //
 //   GET /media/<id> (Bearer or ?token=) -> raw bytes.
-//   Downloading does NOT delete anything: the object stays in R2,
+//   Downloading does NOT delete anything: the object stays stored,
 //   re-downloadable, until the hourly janitor deletes it 7 days
 //   after upload (MEDIA_TTL_SECS) — v0.2.0 changed away from
 //   download-once so a receiver offline at send time (or retrying
 //   a failed download) still gets the file.
 //
-// Staging: chunks land at tmp/<upload_id>/<index>; the last
-// chunk assembles them in order (R2 has no multi-part API here —
-// a single buffered concat, ≤100 MB, well inside Workers'
-// limits), enforces image 16 MB / video 100 MB, then stores
-// media/<id>.bin + the media row.
+// Staging: chunks land at tmp/<upload_id>/<index> in MediaStore
+// (SQLite Durable Objects — no R2, so no payment method needed
+// to deploy). The last chunk checks the total size from the
+// stored chunk sizes, enforces image 16 MB / video 100 MB, then
+// concatenates the parts by streaming into media/<id>.bin —
+// the whole file is never buffered in memory.
+
+// Story-media staging ONLY (v2.3.0 zero-storage chat media).
+//
+// Chat photo/video/voice/document files are NEVER stored on
+// the server: they ride the live WebSocket relay
+// (media_start → binary chunks → media_end → media_ack in
+// durable/inbox.ts), the sender's phone holds the encrypted
+// file in its outbox until the recipient's device confirms it
+// saved the file locally, and retries when the recipient comes
+// online. There is no GET /media/<id> download anymore.
+//
+// The one exception is stories: a story must be viewable by
+// its audience over 24 h while the author may be offline, so
+// its encrypted bytes are staged here, claimed by
+// POST /stories into stories/<id>.bin, and deleted with the
+// story. Unclaimed staging is janitor-deleted after 1 hour.
+//
+//   POST /media/upload?kind=image|video   (story staging)
+//     Headers: Authorization, X-Upload-Id, X-Chunk-Index,
+//              X-Total-Chunks; body = raw chunk (≤10 MB)
+//   -> {"status":"chunk_received",...} or on the last chunk
+//      {"media_id":"...","kind":"image","size_bytes":1234}
+//      Pass media_id to POST /stories to claim it.
 
 import type { Context } from 'hono';
 import { ApiError } from '../errors';
 import * as db from '../db';
-import { param, requireAuth } from './handlers';
+import { requireAuth } from './handlers';
+import {
+  storeConcat,
+  storeDelete,
+  storeHead,
+  storePut,
+} from '../durable/media-store';
 
 const IMAGE_MAX_BYTES = 16 * 1024 * 1024;
 const VIDEO_MAX_BYTES = 100 * 1024 * 1024;
@@ -63,9 +93,7 @@ export async function uploadChunk(c: Context): Promise<Response> {
   if (body.byteLength > CHUNK_MAX_BYTES) {
     throw ApiError.badRequest('chunk too large (max 10 MB per chunk)');
   }
-  await c.env.MEDIA.put(`tmp/${uploadId}/${chunkIndex}`, body, {
-    httpMetadata: { contentType: 'application/octet-stream' },
-  });
+  await storePut(c.env, `tmp/${uploadId}/${chunkIndex}`, body);
 
   if (chunkIndex + 1 !== totalChunks) {
     return Response.json({
@@ -75,18 +103,19 @@ export async function uploadChunk(c: Context): Promise<Response> {
     });
   }
 
-  // Last chunk — assemble in order, enforce the size limit, then store.
+  // Last chunk — check every part is present and the total is
+  // within the limit, then stream-concatenate into the final key.
   const limit = kind === 'image' ? IMAGE_MAX_BYTES : VIDEO_MAX_BYTES;
-  const parts: Uint8Array[] = [];
+  const partKeys: string[] = [];
   let total = 0;
   for (let i = 0; i < totalChunks; i++) {
-    const part = await c.env.MEDIA.get(`tmp/${uploadId}/${i}`);
-    if (!part) {
+    const key = `tmp/${uploadId}/${i}`;
+    const size = await storeHead(c.env, key);
+    if (size === null) {
       throw ApiError.badRequest(`missing chunk ${i} — re-upload the file`);
     }
-    const bytes = new Uint8Array(await part.arrayBuffer());
-    parts.push(bytes);
-    total += bytes.byteLength;
+    partKeys.push(key);
+    total += size;
     if (total > limit) {
       await deleteTmp(c, uploadId, totalChunks);
       throw ApiError.badRequest(
@@ -94,16 +123,8 @@ export async function uploadChunk(c: Context): Promise<Response> {
       );
     }
   }
-  const assembled = new Uint8Array(total);
-  let off = 0;
-  for (const p of parts) {
-    assembled.set(p, off);
-    off += p.length;
-  }
   const mediaId = crypto.randomUUID();
-  await c.env.MEDIA.put(`media/${mediaId}.bin`, assembled, {
-    httpMetadata: { contentType: 'application/octet-stream' },
-  });
+  await storeConcat(c.env, partKeys, `media/${mediaId}.bin`);
   await deleteTmp(c, uploadId, totalChunks);
   await db.storeMedia(c.env.DB, mediaId, userId, kind, total);
   // Uploading is activity — it resets the 30-day clock.
@@ -113,40 +134,16 @@ export async function uploadChunk(c: Context): Promise<Response> {
     media_id: mediaId,
     kind,
     size_bytes: total,
-    url: `/media/${mediaId}`,
   });
 }
 
 async function deleteTmp(c: Context, uploadId: string, totalChunks: number): Promise<void> {
   for (let i = 0; i < totalChunks; i++) {
     try {
-      await c.env.MEDIA.delete(`tmp/${uploadId}/${i}`);
+      await storeDelete(c.env, `tmp/${uploadId}/${i}`);
     } catch {
       /* best effort */
     }
   }
 }
 
-export async function download(c: Context): Promise<Response> {
-  const userId = await requireAuth(c);
-  await db.touchLastActive(c.env.DB, userId);
-  const mediaId = param(c, 'id');
-  const media = await db.getMedia(c.env.DB, mediaId);
-  if (!media) throw ApiError.notFound('media not found or expired');
-  const obj = await c.env.MEDIA.get(`media/${mediaId}.bin`);
-  if (!obj) throw ApiError.notFound('media file is gone');
-  // Re-downloadable: only mark it downloaded. The row and the
-  // object stay until the janitor deletes them 7 days after
-  // upload — the receiver can retry a failed download, and can
-  // still fetch it when they were offline at send time.
-  await db.markMediaDownloaded(c.env.DB, mediaId);
-  const { owner, kind, size } = media;
-  console.log(`media downloaded ${mediaId} owner=${owner} kind=${kind} size=${size}`);
-  return new Response(await obj.arrayBuffer(), {
-    status: 200,
-    headers: {
-      'content-type': 'application/octet-stream',
-      'content-disposition': `attachment; filename="${mediaId}.bin"`,
-    },
-  });
-}

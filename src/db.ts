@@ -13,7 +13,7 @@
 //             last_username_change, last_seen_at
 //   envelopes: opaque base64 ciphertext while the recipient is
 //             offline — deleted on delivery/ack, max 7 days
-//   media:    R2 object metadata, re-downloadable for 7 days
+//   media:    MediaStore object metadata, re-downloadable for 7 days
 //   + groups, stories, devices/prekeys, share sessions, receipts…
 //
 // SQL is unchanged from the SQLite original — D1 is SQLite.
@@ -22,7 +22,7 @@ import { ApiError, dbError } from './errors';
 
 export const RECOVERY_DELAY_SECS = 24 * 60 * 60; // 24 hours
 export const ENVELOPE_TTL_SECS = 7 * 24 * 60 * 60; // undelivered: 7 days
-export const MEDIA_TTL_SECS = 7 * 24 * 60 * 60; // media kept 7 days
+export const MEDIA_TTL_SECS = 60 * 60; // story staging only: unclaimed uploads die in 1 h (v2.3.0 zero-storage chat media)
 export const INACTIVITY_TTL_SECS = 30 * 24 * 60 * 60; // 30-day inactivity rule
 export const STORY_TTL_SECS = 24 * 60 * 60; // stories live 24 hours
 export const STORY_TEXT_MAX_CHARS = 200;
@@ -658,7 +658,7 @@ export async function setGroupPhoto(
   return row?.photo_version ?? 0;
 }
 
-/** Clear a group photo; returns the old relative path (for R2 delete). */
+/** Clear a group photo; returns the old relative path (for MediaStore delete). */
 export async function clearGroupPhoto(
   db: D1Database,
   groupId: string,
@@ -692,7 +692,7 @@ export async function getGroupPhoto(
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// Media (R2 holds the bytes; this table is the index)
+// Media (MediaStore holds the bytes; this table is the index)
 // ---------------------------------------------------------------------------
 
 export async function storeMedia(
@@ -1342,7 +1342,7 @@ export async function deleteStoryRows(db: D1Database, storyId: string): Promise<
 }
 
 /** Hourly janitor: expired stories + their audience/view rows →
- * the ids whose R2 objects the caller must delete (Rust
+ * the ids whose stored objects the caller must delete (Rust
  * delete_expired_stories cleans all three tables). */
 export async function deleteExpiredStories(db: D1Database): Promise<string[]> {
   const ids = await db
@@ -1543,6 +1543,37 @@ export async function presenceList(db: D1Database): Promise<{ user_id: string }[
   return res.results;
 }
 
+/** Replace a watcher's contact list (presence privacy, 0004). */
+export async function setPresenceWatchers(
+  db: D1Database,
+  watcherId: string,
+  targetIds: string[],
+): Promise<void> {
+  const stmts = [
+    db.prepare('DELETE FROM presence_watchers WHERE watcher_id = ?').bind(watcherId),
+    ...targetIds.map((t) =>
+      db
+        .prepare(
+          'INSERT OR IGNORE INTO presence_watchers (watcher_id, target_id) VALUES (?, ?)',
+        )
+        .bind(watcherId, t),
+    ),
+  ];
+  await db.batch(stmts);
+}
+
+/** Who may see this user's presence: their watchers. */
+export async function presenceWatchersOf(
+  db: D1Database,
+  targetId: string,
+): Promise<string[]> {
+  const res = await db
+    .prepare('SELECT watcher_id FROM presence_watchers WHERE target_id = ?')
+    .bind(targetId)
+    .all<{ watcher_id: string }>();
+  return res.results.map((r) => r.watcher_id);
+}
+
 // ---------------------------------------------------------------------------
 // Janitor (cron.ts)
 // ---------------------------------------------------------------------------
@@ -1552,8 +1583,8 @@ export interface StaleCleanup {
   mediaIds: string[];
 }
 
-/** Zero-storage: no message rows exist. Only missed calls (7 d)
- * and orphaned story/media rows (7 d) age out here. */
+/** Zero-storage: no message or chat-media rows exist. Only
+ * missed calls (7 d) and unclaimed story staging (1 h) age out. */
 export async function cleanupStale(db: D1Database): Promise<StaleCleanup> {
   const t = now();
   const missedRes = await db
@@ -1579,7 +1610,7 @@ export interface InactiveCleanup {
 /**
  * Delete users inactive for 30+ days, cascading to everything
  * they own (set-based; the Rust version looped per user).
- * Returns the ids/paths the caller must delete from R2.
+ * Returns the ids/paths the caller must delete from MediaStore.
  */
 export async function deleteInactiveUsers(db: D1Database): Promise<InactiveCleanup> {
   const cutoff = now() - INACTIVITY_TTL_SECS;
@@ -1631,7 +1662,7 @@ export async function deleteInactiveUsers(db: D1Database): Promise<InactiveClean
 
 /**
  * Full account deletion (recovery words proven) — rows first in
- * one atomic batch, R2 objects after (best-effort).
+ * one atomic batch, stored objects after (best-effort).
  */
 export async function deleteAccountCascade(
   db: D1Database,
@@ -1675,7 +1706,7 @@ export async function deleteAccountCascade(
   }
 
   await db.batch([
-    // Stories by this author (rows; R2 files deleted after).
+    // Stories by this author (rows; stored files deleted after).
     db.prepare('DELETE FROM story_views WHERE story_id IN (SELECT id FROM stories WHERE author_user_id = ?)').bind(userId),
     db.prepare('DELETE FROM story_visible_to WHERE story_id IN (SELECT id FROM stories WHERE author_user_id = ?)').bind(userId),
     db.prepare('DELETE FROM stories WHERE author_user_id = ?').bind(userId),

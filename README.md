@@ -14,7 +14,7 @@ few intentional differences.
 | HTTP | axum | Hono |
 | Runtime | tokio on Render (Docker) | Cloudflare Workers |
 | Database | SQLite file (`data/tabut.db`) | D1 (`migrations/0001..0003` — **no message tables**) |
-| Media | `data/media/` folder | R2 bucket `tabut-media` |
+| Media | `data/media/` folder | MediaStore Durable Objects (SQLite, ×16 shards) — **no R2**, so no payment method is needed to deploy |
 | WebSockets | one actor per socket | Durable Objects (hibernation API) |
 | Presence / offline queue | in-process `DashMap` | `INBOX` DO (one per user) |
 | Share relay rooms | in-process registry | `ShareHub` + `ShareRoom` DOs |
@@ -47,14 +47,16 @@ QR linking and the register rate limit.
 ## Deploy
 
 ```bash
+npx wrangler login
 npx wrangler d1 create tabut          # paste the id into wrangler.jsonc
-npx wrangler r2 bucket create tabut-media
 npm run db:remote                     # apply migrations to production D1
+# No R2 bucket: file bytes live in MediaStore Durable Objects,
+# so a card-free Cloudflare account can deploy this as-is.
 
 npx wrangler secret put TOKEN_SECRET            # openssl rand -hex 32  (required)
 npx wrangler secret put TURN_KEY_API_TOKEN      # optional — Cloudflare Realtime TURN
 # also set the non-secret TURN_KEY_ID var in wrangler.jsonc
-npx wrangler secret put BACKUP_KEY              # optional — daily D1→R2 backup
+npx wrangler secret put BACKUP_KEY              # optional — daily D1→MediaStore backup
 # BACKUP_KEY = openssl rand -hex 32
 npx wrangler secret put FCM_PROJECT_ID          # optional — push
 npx wrangler secret put FCM_SERVICE_ACCOUNT_JSON
@@ -69,14 +71,14 @@ Runs on the **Free plan** too — see [Running on the Free plan](#running-on-the
 | Name | Kind | Purpose |
 |---|---|---|
 | `DB` | D1 | users, keys/devices, groups, stories, missed calls, presence, shares — **no message content** (0003) |
-| `MEDIA` | R2 | `media/` chunks → assembled blobs, `avatars/`, `group-avatars/`, `stories/` |
+| `MEDIA_STORE` | DO (×16 shards) | file bytes: `media/` blobs, `avatars/`, `group-avatars/`, `stories/`, `tmp/` upload staging, `backups/` snapshots |
 | `INBOX` | DO (per user) | `/ws` sockets, presence, live delivery + media relay, pending calls, alarm jobs |
 | `RELAY_HUB` | DO (singleton) | `/relay/share` handshake + routing to rooms |
 | `SHARE_ROOM` | DO (per room) | binary frame fan-out, host grace, revoke |
 | `RATE_LIMIT` | DO (per key) | fixed-window counters |
 | `TOKEN_SECRET` | secret | HMAC key for the 30-day session tokens (required) |
 | `TURN_KEY_ID` / `TURN_KEY_API_TOKEN` | var + secret | Cloudflare Realtime TURN — `POST /calls/turn` mints short-lived ICE credentials |
-| `BACKUP_KEY` | secret (optional) | AES-256 key for the daily encrypted D1 → R2 snapshot |
+| `BACKUP_KEY` | secret (optional) | AES-256 key for the daily encrypted D1 → MediaStore snapshot |
 | `FCM_*` | secret | Firebase HTTP v1 data-only push (HIGH priority) |
 | `GITHUB_RELEASE_REPO` | var | `GET /app/latest` release source (default `masudibnbelat/tabut`) |
 
@@ -154,7 +156,7 @@ server is a live postman only.
 | **stories** (24 h, `key_envelope` E2EE) + avatars | the one content store (broadcasts) — public by design for avatars |
 | `missed_calls` (7 d) | who called while you were offline |
 | FCM tokens, presence, share-room metadata, recovery requests | wakeups + routing |
-| daily encrypted D1→R2 snapshot | your own `BACKUP_KEY`, covers only the rows above |
+| daily encrypted D1→MediaStore snapshot | your own `BACKUP_KEY`, covers only the rows above |
 
 **Wire contract (the app must follow):**
 
@@ -171,7 +173,7 @@ server is a live postman only.
 4. **Group sends** answer `{sent_to, pending}` — retry the POST
    with the same envelope `mid` until `pending` is 0; the `mid`
    becomes the frame id so recipients dedup retries.
-5. **Chat files ride the WebSocket**, never R2:
+5. **Chat files ride the WebSocket**, never stored:
    `media_start {to, mid, kind, size, name}` → `media_started`
    (or `media_pending` = recipient offline: keep the file and
    retry) → binary frames (≤ 1 MB each) → `media_end {mid}` →
@@ -190,13 +192,57 @@ exposes:
 | Feature | End-to-end encrypted? |
 |---|---|
 | Text messages | ✅ Signal-style per-device envelopes (`e2ee2.`/`e2ee3.`); **zero-storage**: not even ciphertext is kept — live relay only, sender's outbox retries; pushes carry no content |
-| Chat photo / video | ✅ client-encrypts each chunk; the file rides the live WebSocket relay and is **never written to R2** (R2 holds only story/avatar bytes) |
-| Stories (text/photo/video) | ✅ `key_envelope` distributes the media key over E2EE |
+| Chat photo / video / voice / document | ✅ **zero-storage (v2.3.0)**: encrypted chunks ride the live WebSocket relay (`media_start` → binary → `media_end` → recipient `media_ack` after saving locally); the sender's outbox holds the file and retries until acked. No download endpoint exists. MediaStore holds only story (24 h) and avatar ciphertext |
+| Stories (text/photo/video) | ✅ sealed `e2eeg1.` `key_envelope` is mandatory (text + media key inside); a story without one is refused, stored text stays empty |
 | Screen / camera / mic share | ✅ every relay frame is AES-GCM with a key derived from the share password (client side); the server only routes |
 | Calls (audio/video/screen) | ✅ peer-to-peer DTLS-SRTP; even the TURN relay sees only encrypted packets |
 | Call signaling metadata | ❌ necessarily visible: who calls whom, ring state, `kind`/`room`/`isVideo`. SDP can be encrypted by the app inside `payload` — the server never parses it |
-| Avatars / group photos | public assets by design (optional `TPE1` encrypted upload) |
+| Avatars / group photos | ✅ `TPE1` encrypted upload is mandatory (plaintext refused); reading needs a login (group photo: members only), keys travel over E2EE control messages |
 | Delivery metadata | ❌ who talks to whom and when — inherent to any relay |
+
+## Zero-storage chat media (v2.3.0)
+
+Chat files are never stored on the server. The sender encrypts
+the file on-device, streams ciphertext chunks over the live
+relay, and keeps the file in its local outbox until the
+recipient's device sends `media_ack` (saved locally) — offline
+recipients simply get it on the next retry when both are
+online, exactly like zero-storage messages. The recipient
+saves the decrypted file in local storage/SQLite, so it stays
+viewable offline forever. Trade-off: if the sender's phone or
+app data is lost before delivery, the file is lost with it;
+group files are relayed per member.
+
+Stored ciphertext remains only where live delivery cannot
+work: stories (24 h, audience may be offline; unclaimed
+staging dies in 1 h), avatars/group photos (fetched any time),
+and the optional encrypted daily backup.
+
+## Privacy hardening (v2.2.1)
+
+Leak audit fixes, all fail-closed:
+
+* Avatar/group-photo reads need a login (group: members only);
+  plaintext photo uploads are refused — `TPE1` ciphertext only.
+* Stories without a sealed `e2eeg1.` key envelope are refused;
+  no readable story text is ever stored.
+* Share passwords never reach the server in any form: create,
+  join, info and the relay handshake accept only the SHA-256
+  blind token. The old server-generated-password fallback and
+  legacy `?pwd=` links are removed.
+* Profile, presence, username-exists and public-key lookups
+  need a login. Presence broadcasts go only to contacts who
+  sent a `watch` frame naming you (migration 0004), never to
+  every online account.
+* `?token=` is accepted only for `/media/` downloads; every
+  other route needs the Authorization header.
+* `ALLOWED_ORIGINS` var pins browser CORS when set.
+
+What the server still necessarily sees (metadata): who talks
+to whom and when, group membership, presence of watched
+contacts, missed-call records, file sizes/kinds, and FCM push
+payloads carry the sender username (Google sees that; message
+content never rides a push).
 
 ## Deviations from the Rust server
 
@@ -219,9 +265,14 @@ exposes:
 ## Running on the Free plan
 
 The port targets the **Workers Free plan** — every Cloudflare
-product it touches has a free tier (Workers, D1, R2, Durable
+product it touches has a free tier (Workers, D1, Durable
 Objects, STUN, TURN up to the shared 1,000 GB/month Realtime
-egress tier). The limits that shape the code:
+egress tier) — and none of them needs a payment method, which
+is why file storage is MediaStore Durable Objects and not R2
+(R2's free tier still requires a card on file to switch on).
+Free-plan file storage is 5 GB total across all Durable
+Objects; media expires after 7 days and stories after 24
+hours, so personal-scale use stays well inside it. The limits that shape the code:
 
 | Free-plan limit | How the code lives with it |
 |---|---|
@@ -237,14 +288,13 @@ egress tier). The limits that shape the code:
 Going over a Free limit **fails the operation** (error 1102 for
 CPU, 1027 for requests) until 00:00 UTC — it is never billed.
 
-## Backups (daily D1 → R2 snapshot)
+## Backups (daily D1 → MediaStore snapshot)
 
 The Rust server's hourly encrypted GitHub backup was dropped (no
 service outside Cloudflare). In its place a **daily 03:00 UTC
 cron** serialises every D1 table, encrypts it with AES-256-GCM
-under `BACKUP_KEY` and stores `backups/d1-<timestamp>.enc` in the
-R2 bucket — newest 7 kept. Everything stays inside your Cloudflare
-account.
+under `BACKUP_KEY` and stores `backups/d1-<timestamp>.enc` in MediaStore — newest 7
+kept. Everything stays inside your Cloudflare account.
 
 ```bash
 npx wrangler secret put BACKUP_KEY        # openssl rand -hex 32
@@ -258,8 +308,8 @@ BACKUP_KEY=<64 hex> npx tsx scripts/decrypt-backup.ts backups/d1-....enc > snaps
 ```
 
 Without `BACKUP_KEY` the cron logs a warning and skips — nothing
-else breaks. Consider R2 bucket versioning / a second bucket in a
-different Cloudflare account if you want a true offsite copy.
+else breaks. For a true offsite copy, download a snapshot now and then —
+MediaStore lives in the same account as the database it backs up.
 
 ## Migrating from the Rust server
 
@@ -274,9 +324,9 @@ different Cloudflare account if you want a true offsite copy.
 * **Tokens** — the wire format is unchanged
   (`b64url(uid).b64url(exp).b64url(HMAC-SHA256(secret,"uid.exp"))`),
   so keeping the old `TOKEN_SECRET` value keeps sessions valid.
-* **Media** — copy `data/media/` into the R2 bucket with the same
-  relative paths (`media/…`, `avatars/…`, `group-avatars/…`,
-  `stories/…`).
+* **Media** — re-upload `data/media/` files under the same keys
+  (`media/…`, `avatars/…`, `group-avatars/…`, `stories/…`) through
+  the MediaStore helpers in `src/durable/media-store.ts`.
 * **Presence / sockets** — nothing to migrate: the Rust server's
   in-memory maps restart empty, and so do the DOs.
 * **Calls** — the LiveKit room path is gone. The app must switch
@@ -298,6 +348,7 @@ src/index.ts               Hono app + upgrade fastPath + cron
 src/routes/                REST handlers (per Rust handler module)
 src/durable/inbox.ts       per-user DO: /ws, presence, delivery, calls
 src/durable/share-room.ts  ShareHub + ShareRoom DOs (share relay)
+src/durable/media-store.ts MediaStore DOs — file bytes, no R2 (v2.2.0)
 src/ratelimit.ts           RateLimit DO
 src/auth.ts, db.ts, fcm.ts, cron.ts, env.ts, errors.ts
 src/share_viewer.html      browser share viewer (GET /share/:roomId)

@@ -26,6 +26,7 @@ import {
   verifySecret,
 } from '../auth';
 import { rateLimit } from '../ratelimit';
+import { storeDelete } from '../durable/media-store';
 import { json, requireAuth, scheduleRecoveryAlarm, cancelRecoveryAlarm } from './handlers';
 
 /**
@@ -162,7 +163,7 @@ interface DeleteAccountReq {
 
 /**
  * Settings → Delete account: the 1-3 recovery words are the ONLY
- * credential. Rows first (one atomic batch), R2 files after.
+ * credential. Rows first (one atomic batch), stored files after.
  */
 export async function deleteAccount(c: Context): Promise<Response> {
   const usernameKey = (await peekUsername(c)) ?? '';
@@ -187,7 +188,7 @@ export async function deleteAccount(c: Context): Promise<Response> {
   // Files, best-effort (a missing file is already gone).
   for (const rel of files) {
     try {
-      await c.env.MEDIA.delete(rel);
+      await storeDelete(c.env, rel);
     } catch {
       /* best effort */
     }
@@ -195,7 +196,7 @@ export async function deleteAccount(c: Context): Promise<Response> {
   for (const id of storyIds) {
     for (const rel of [`stories/${id}.bin`, `stories/${id}_thumb.bin`]) {
       try {
-        await c.env.MEDIA.delete(rel);
+        await storeDelete(c.env, rel);
       } catch {
         /* best effort */
       }
@@ -203,7 +204,7 @@ export async function deleteAccount(c: Context): Promise<Response> {
   }
   for (const ext of ['jpg', 'png', 'webp', 'tpe']) {
     try {
-      await c.env.MEDIA.delete(`avatars/${userId}.${ext}`);
+      await storeDelete(c.env, `avatars/${userId}.${ext}`);
     } catch {
       /* best effort */
     }

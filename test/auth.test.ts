@@ -169,16 +169,15 @@ describe('share credentials', () => {
     expect(await shareAuthToken('pw12')).toBe(t);
   });
 
-  it('verifyShare accepts the blind token, the raw password, or legacy plaintext', async () => {
+  it('verifyShare accepts ONLY the blind token — raw password refused (v2.2.1)', async () => {
     const token = await shareAuthToken('hunter22');
     const stored = await hashSecret(token);
     expect(await verifyShare(token, null, stored)).toBe(true);
-    expect(await verifyShare(null, 'hunter22', stored)).toBe(true);
-    expect(await verifyShare(null, 'wrong', stored)).toBe(false);
+    // The password itself must never reach the server, so even
+    // the correct one is refused as a credential.
+    expect(await verifyShare(null, 'hunter22', stored)).toBe(false);
+    expect(await verifyShare('0'.repeat(64), null, stored)).toBe(false);
     expect(await verifyShare(null, null, stored)).toBe(false);
-
-    const legacy = await hashSecret('hunter22');
-    expect(await verifyShare(null, 'hunter22', legacy)).toBe(true);
   });
 });
 
