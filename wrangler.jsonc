@@ -8,7 +8,7 @@
   // Workers Logs (tracing replacement): console.log output is kept
   // in the dashboard under Observability.
   "observability": {
-    "enabled": true
+    "enabled": true,
   },
 
   // Hourly janitor (replaces the Rust tokio interval task):
@@ -16,7 +16,7 @@
   // expired share sessions. Plus a daily 03:00 UTC encrypted
   // D1 → MediaStore snapshot (needs the BACKUP_KEY secret).
   "triggers": {
-    "crons": ["0 * * * *", "0 3 * * *"]
+    "crons": ["0 * * * *", "0 3 * * *"],
   },
 
   // D1 (replaces data/tabut.db SQLite).
@@ -26,11 +26,10 @@
     {
       "binding": "DB",
       "database_name": "tabut",
-      "database_id": "REPLACE_WITH_D1_DATABASE_ID",
-      "migrations_dir": "migrations"
-    }
+      "database_id": "4bfdade9-d326-4154-ac78-d7aa69c26665",
+      "migrations_dir": "migrations",
+    },
   ],
-
 
   // Durable Objects:
   //   INBOX      — one per user: WebSocket, presence, offline
@@ -50,18 +49,18 @@
       { "name": "RELAY_HUB", "class_name": "ShareHub" },
       { "name": "SHARE_ROOM", "class_name": "ShareRoom" },
       { "name": "RATE_LIMIT", "class_name": "RateLimit" },
-      { "name": "MEDIA_STORE", "class_name": "MediaStore" }
-    ]
+      { "name": "MEDIA_STORE", "class_name": "MediaStore" },
+    ],
   },
   "migrations": [
     {
       "tag": "v1",
-      "new_sqlite_classes": ["Inbox", "ShareHub", "ShareRoom", "RateLimit"]
+      "new_sqlite_classes": ["Inbox", "ShareHub", "ShareRoom", "RateLimit"],
     },
     {
       "tag": "v2",
-      "new_sqlite_classes": ["MediaStore"]
-    }
+      "new_sqlite_classes": ["MediaStore"],
+    },
   ],
 
   // Non-secret defaults. Secrets go in `.dev.vars` locally and
@@ -79,7 +78,7 @@
     // Browser origins allowed to call the API (comma-separated).
     // Empty = any origin. Set this to your web client's origin
     // (e.g. "https://your-web.vercel.app") once it is deployed.
-    "ALLOWED_ORIGINS": ""
+    "ALLOWED_ORIGINS": "",
   },
 
   // Invite pages + the browser share viewer are served by the
@@ -88,7 +87,7 @@
     {
       "type": "Text",
       "globs": ["**/*.html"],
-      "fallthrough": true
-    }
-  ]
+      "fallthrough": true,
+    },
+  ],
 }
