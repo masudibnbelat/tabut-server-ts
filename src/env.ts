@@ -16,7 +16,7 @@ import type { ShareHub, ShareRoom } from './durable/share-room';
 import type { RateLimit } from './ratelimit';
 import type { MediaStore } from './durable/media-store';
 
-export const VERSION = '2.3.0';
+export const VERSION = '2.3.1';
 
 export interface Env {
   // D1 — the whole database (was data/tabut.db).
