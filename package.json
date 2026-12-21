@@ -1,0 +1,30 @@
+{
+  "name": "tabut-server",
+  "version": "2.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Tabut server — Hono/Cloudflare Workers relay only. Never stores plaintext messages.",
+  "license": "MIT",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:local": "wrangler d1 migrations apply tabut --local",
+    "db:remote": "wrangler d1 migrations apply tabut --remote",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "smoke": "tsx scripts/smoke.ts"
+  },
+  "dependencies": {
+    "hono": "^4.7.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20251117.0",
+    "@types/ws": "^8.5.14",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0",
+    "ws": "^8.18.0",
+    "wrangler": "^4.0.0"
+  }
+}

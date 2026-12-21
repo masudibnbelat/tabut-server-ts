@@ -1,0 +1,89 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tabut-server",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-04-01",
+  "workers_dev": true,
+
+  // Workers Logs (tracing replacement): console.log output is kept
+  // in the dashboard under Observability.
+  "observability": {
+    "enabled": true
+  },
+
+  // Hourly janitor (replaces the Rust tokio interval task):
+  // expired envelopes / media, 30-day inactive accounts, expired
+  // stories, expired share sessions. Plus a daily 03:00 UTC
+  // encrypted D1 → R2 snapshot (needs the BACKUP_KEY secret).
+  "triggers": {
+    "crons": ["0 * * * *", "0 3 * * *"]
+  },
+
+  // D1 (replaces data/tabut.db SQLite).
+  // Run `wrangler d1 create tabut` once and paste the id below,
+  // then `npm run db:remote`.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tabut",
+      "database_id": "REPLACE_WITH_D1_DATABASE_ID",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  // R2 (replaces the data/media folder: chat blobs, avatars,
+  // group photos, story media, chunk staging).
+  // `wrangler r2 bucket create tabut-media`.
+  "r2_buckets": [
+    {
+      "binding": "MEDIA",
+      "bucket_name": "tabut-media"
+    }
+  ],
+
+  // Durable Objects:
+  //   INBOX      — one per user: WebSocket, presence, offline
+  //                delivery, pending calls, DO-alarm jobs (ws.rs)
+  //   RELAY_HUB  — terminates /relay/share sockets, handshakes
+  //                the first frame, routes to the room (relay.rs)
+  //   SHARE_ROOM — one per share room: frame fan-out + graces
+  //   RATE_LIMIT — fixed-window counters per IP (ratelimit.rs)
+  "durable_objects": {
+    "bindings": [
+      { "name": "INBOX", "class_name": "Inbox" },
+      { "name": "RELAY_HUB", "class_name": "ShareHub" },
+      { "name": "SHARE_ROOM", "class_name": "ShareRoom" },
+      { "name": "RATE_LIMIT", "class_name": "RateLimit" }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["Inbox", "ShareHub", "ShareRoom", "RateLimit"]
+    }
+  ],
+
+  // Non-secret defaults. Secrets go in `.dev.vars` locally and
+  // `wrangler secret put ...` in production:
+  //   TOKEN_SECRET            (required) openssl rand -hex 32
+  //   TURN_KEY_API_TOKEN      Cloudflare Realtime TURN API token
+  //   BACKUP_KEY              daily D1→R2 snapshot AES-256 key
+  //                            (openssl rand -hex 32)
+  //   FCM_PROJECT_ID / FCM_SERVICE_ACCOUNT_JSON (push)
+  "vars": {
+    "GITHUB_RELEASE_REPO": "masudibnbelat/tabut",
+    // Cloudflare Realtime TURN key id (Dashboard → Realtime →
+    // TURN Server). Empty = /calls/turn answers STUN-only.
+    "TURN_KEY_ID": ""
+  },
+
+  // Invite pages + the browser share viewer are served by the
+  // Worker itself (replaces src/share_viewer.html include).
+  "rules": [
+    {
+      "type": "Text",
+      "globs": ["**/*.html"],
+      "fallthrough": true
+    }
+  ]
+}

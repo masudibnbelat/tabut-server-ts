@@ -1,0 +1,16 @@
+# Copy to `.dev.vars` for local development.
+# Generate with:  openssl rand -hex 32
+# Required in production too:  npx wrangler secret put TOKEN_SECRET
+TOKEN_SECRET=replace-me-with-64-hex-chars
+
+# Optional — Cloudflare Realtime TURN (POST /calls/turn answers
+# STUN-only until both are set). Dashboard → Realtime → TURN Server:
+# TURN_KEY_ID=
+# TURN_KEY_API_TOKEN=
+
+# Optional — daily encrypted D1 → R2 backup (AES-256 key,64 hex)
+# BACKUP_KEY=
+
+# Optional — Firebase Cloud Messaging (push nudges)
+# FCM_PROJECT_ID=
+# FCM_SERVICE_ACCOUNT_JSON={"type":"service_account", ...}
