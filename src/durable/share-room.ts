@@ -24,7 +24,11 @@
 //     {type:"ready", role, kind, host_username} | {type:"error",
 //     message:"…"} then close.
 //   later text: {type:"media-state", video, mic} → forwarded as
-//   {type:"peer-media", …, username}; {type:"leave"} ends the
+//   {type:"peer-media", …, username}; {type:"rx-stats",
+//   gap_ms, frames, bytes} (receiver health, metadata only)
+//   → forwarded to the other side(s) so a sender can step
+//   its quality down when the receiver is starving;
+//   {type:"leave"} ends the
 //   socket; the host also gets {type:"viewers", count, app_count,
 //   web_count}, {type:"peer-joined"|"peer-left", username}.
 //   Binary frames are OPAQUE: [kind u8:1=video,2=audio][seq u32
@@ -512,6 +516,34 @@ export class ShareHub extends DurableObject<Env> {
         type: 'peer-media',
         video: value.video === true,
         mic: value.mic === true,
+        username: att.username,
+      });
+      if (att.role === 'host') {
+        for (const cid of this.roomConnIds(att.roomId)) {
+          const a = this.byConn?.get(cid);
+          if (a && a.role !== 'host') this.safeSendWs(this.wsOf(att.roomId, cid), frame);
+        }
+      } else {
+        const host = this.findHost(att.roomId);
+        if (host) this.safeSendWs(host.ws, frame);
+      }
+    }
+    if (type === 'rx-stats') {
+      // Receiver feedback (v2.3.5): a viewer reporting a big
+      // received-video gap tells the host to step down; the
+      // host reporting one tells publishing viewers the same.
+      // Numbers are clamped; the payload is metadata only and
+      // the media stays end-to-end encrypted. Old clients
+      // ignore the unknown text type.
+      const clamp = (v: unknown, max: number): number => {
+        const n = typeof v === 'number' && Number.isFinite(v) ? Math.floor(v) : 0;
+        return Math.min(max, Math.max(0, n));
+      };
+      const frame = JSON.stringify({
+        type: 'rx-stats',
+        gap_ms: clamp(value.gap_ms, 600_000),
+        frames: clamp(value.frames, 100_000),
+        bytes: clamp(value.bytes, 1_000_000_000),
         username: att.username,
       });
       if (att.role === 'host') {

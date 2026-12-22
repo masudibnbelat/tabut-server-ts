@@ -329,15 +329,63 @@ export async function getPresence(c: Context): Promise<Response> {
     'presence lookups',
   );
   const username = param(c, 'username');
-  const user = await db.getUserByUsername(c.env.DB, username);
+  const rows = await db.getPresenceRows(c.env.DB, [username.toLowerCase()]);
+  const user = rows.get(username.toLowerCase());
   if (!user) throw ApiError.notFound('no such username');
-  const lastSeen = await db.getLastSeen(c.env.DB, user.id);
   const online = await inboxRpc(c, user.id, '/isOnline', {});
   return Response.json({
     username,
     online: online !== null && online.online === true,
-    last_seen_at: lastSeen,
+    last_seen_at: user.last_seen_at,
   });
+}
+
+interface PresenceBatchReq {
+  usernames?: unknown;
+}
+
+/** Presence for many users in one request (v2.3.3): the app
+ * used to ask once per buddy every 20-30 seconds. Same
+ * login-only rule as the single lookup; a missing account
+ * comes back exists:false instead of failing the batch. */
+export async function postPresenceBatch(c: Context): Promise<Response> {
+  await requireAuth(c);
+  await rateLimit(
+    c.env,
+    `${clientIp(c.req.raw.headers)}:presence`,
+    30,
+    60,
+    'presence lookups',
+  );
+  const req = await json<PresenceBatchReq>(c);
+  const raw = Array.isArray(req.usernames) ? req.usernames : [];
+  const usernames = [
+    ...new Set(
+      raw
+        .filter((u): u is string => typeof u === 'string')
+        .map((u) => u.trim().toLowerCase())
+        .filter((u) => u !== ''),
+    ),
+  ].slice(0, 100);
+  // One D1 query for everyone (v2.3.4); only the online
+  // check still goes to each user's inbox, in parallel.
+  const rows = await db.getPresenceRows(c.env.DB, usernames);
+  const results = await Promise.all(
+    usernames.map(async (username) => {
+      const user = rows.get(username);
+      if (!user) {
+        return { username, exists: false, online: false, last_seen_at: null };
+      }
+      const online = await inboxRpc(c, user.id, '/isOnline', {});
+      return {
+        username,
+        exists: true,
+        online: online !== null && online.online === true,
+        last_seen_at: user.last_seen_at,
+      };
+    }),
+  );
+  return Response.json({ results });
 }
 
 interface DisplayNameReq {

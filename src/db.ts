@@ -173,7 +173,36 @@ export interface ShareSession {
 // ---------------------------------------------------------------------------
 
 export async function touchLastActive(db: D1Database, userId: string): Promise<void> {
-  await db.prepare('UPDATE users SET last_active_at = ? WHERE id = ?').bind(now(), userId).run();
+  // Throttled in SQL (v2.3.4): this ran a D1 write on
+  // nearly every request, but the 30-day inactivity rule
+  // only needs day accuracy — write at most hourly.
+  const t = now();
+  await db
+    .prepare(
+      'UPDATE users SET last_active_at = ? WHERE id = ? ' +
+        'AND (last_active_at IS NULL OR last_active_at < ?)',
+    )
+    .bind(t, userId, t - 3600)
+    .run();
+}
+
+/** Presence rows for many usernames in ONE query (v2.3.4):
+ * the batch endpoint used to run two D1 queries per buddy. */
+export async function getPresenceRows(
+  db: D1Database,
+  usernames: string[],
+): Promise<Map<string, { id: string; last_seen_at: number | null }>> {
+  const out = new Map<string, { id: string; last_seen_at: number | null }>();
+  if (usernames.length === 0) return out;
+  const marks = usernames.map(() => '?').join(', ');
+  const { results } = await db
+    .prepare(`SELECT id, username, last_seen_at FROM users WHERE username IN (${marks})`)
+    .bind(...usernames)
+    .all<{ id: string; username: string; last_seen_at: number | null }>();
+  for (const row of results) {
+    out.set(row.username, { id: row.id, last_seen_at: row.last_seen_at });
+  }
+  return out;
 }
 
 export async function touchLastSeen(db: D1Database, userId: string, at = now()): Promise<void> {

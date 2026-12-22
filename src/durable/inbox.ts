@@ -795,6 +795,15 @@ export class Inbox extends DurableObject<Env> {
 
     const live = await this.deliverTo(toUserId, toDeviceId, frame);
     if (live) {
+      // A socket the server believes live may belong to a
+      // backgrounded/killed app that never reads the frame.
+      // Nudge with FCM anyway (throttled): the phone wakes,
+      // and the sender's outbox retry lands while it is up.
+      if (!isSync && this.claimMessagePush()) {
+        const fromUsername = await this.usernameOf(this.userId);
+        const token = await db.getFcmToken(this.env.DB, toUserId);
+        await this.pushFcm(toUserId, token, messagePush(fromUsername ?? ''));
+      }
       this.replyTo(deviceId, { type: 'sent', id: envelopeId });
       return;
     }

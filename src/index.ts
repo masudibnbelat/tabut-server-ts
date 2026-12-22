@@ -100,6 +100,7 @@ app.get('/users/:username/exists', (c) => h.userExists(c));
 app.get('/users/:username/public-key', (c) => h.publicKey(c));
 app.get('/users/:username/profile', (c) => h.getProfile(c));
 app.get('/users/:username/presence', (c) => h.getPresence(c));
+app.post('/presence/batch', (c) => h.postPresenceBatch(c));
 app.get('/users/:username/avatar', (c) => h.getAvatar(c));
 app.post('/users/me/display-name', (c) => h.setDisplayName(c));
 app.post('/users/me/username', (c) => h.setUsername(c));

@@ -48,10 +48,10 @@ async function storyJson(c: Context, story: StoryRow, viewerId: string): Promise
   return {
     id: story.id,
     author_username: author?.username ?? 'unknown',
-    author_display_name: author?.display_name ?? null,
+    author_display_name: author?.display_name?.trim() ? author.display_name : (author?.username ?? 'unknown'),
     author_has_avatar: (author?.avatar_path ?? null) !== null,
     kind: story.kind,
-    text: story.text,
+    text: story.text ?? '',
     // Opaque to the server: per-viewer wrapped keys + the
     // encrypted story text (v1.3.7).
     key_envelope: story.key_envelope,
@@ -285,7 +285,7 @@ export async function listStoryViewers(c: Context): Promise<Response> {
     if (!u) continue;
     viewers.push({
       username: u.username,
-      display_name: u.display_name,
+      display_name: u.display_name?.trim() ? u.display_name : u.username,
       has_avatar: u.avatar_path !== null,
       viewed_at: row.viewed_at,
     });

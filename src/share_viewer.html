@@ -249,6 +249,24 @@
       var reconnectTimer = null;
       var hostAway = false;
       var lastFrameAt = 0;
+      // Receiver feedback (rx-stats): received-video health
+      // reported to the host ~every 2 s so its sender can
+      // step down when this page is starving. Metadata only.
+      var lastVideoAt = 0;
+      var rxVideoFrames = 0;
+      var rxVideoBytes = 0;
+      setInterval(function () {
+        if (finished || !ws || ws.readyState !== WebSocket.OPEN) return;
+        var gap = lastVideoAt ? Date.now() - lastVideoAt : 0;
+        try {
+          ws.send(JSON.stringify({
+            type: "rx-stats", gap_ms: gap,
+            frames: rxVideoFrames, bytes: rxVideoBytes
+          }));
+        } catch (e) {}
+        rxVideoFrames = 0;
+        rxVideoBytes = 0;
+      }, 2000);
 
       function setDot(state) { els.netDot.className = "netdot " + state; }
       setInterval(function () {
@@ -346,6 +364,17 @@
       var micStream = null;
       var camTimer = null;
       var camEncoding = false;
+      // Own-camera sender tiers (same shape as the app):
+      // start light, step down when the host reports a big
+      // received-video gap, step back up after clean reports.
+      var camTier = 0;
+      var camGoodReports = 0;
+      var camLastDowngradeAt = 0;
+      var CAM_TIERS = [
+        { width: 320, quality: 0.40, interval: 200 },
+        { width: 400, quality: 0.44, interval: 150 },
+        { width: 480, quality: 0.50, interval: 120 }
+      ];
       var micCtx = null;
       var micNodes = null;
       var videoSeq = 0;
@@ -379,7 +408,7 @@
       }
       async function sendFrame(kindByte, payload) {
         if (!ws || ws.readyState !== WebSocket.OPEN || !key || finished) return;
-        if (kindByte === 1 && ws.bufferedAmount > 160 * 1024) return; // drop stale video
+        if (kindByte === 1 && ws.bufferedAmount > 64 * 1024) return; // drop stale video
         var frame = await encryptFrame(kindByte, payload);
         if (ws && ws.readyState === WebSocket.OPEN) ws.send(frame);
       }
@@ -406,10 +435,11 @@
       }
       function captureLoop() {
         if (!camOn) return;
-        camTimer = setTimeout(captureLoop, 140);
+        var tier = CAM_TIERS[camTier];
+        camTimer = setTimeout(captureLoop, tier.interval);
         var video = els.selfView;
         if (camEncoding || video.readyState < 2 || !video.videoWidth) return;
-        var scale = Math.min(1, 720 / video.videoWidth);
+        var scale = Math.min(1, tier.width / video.videoWidth);
         var w = Math.max(2, Math.round(video.videoWidth * scale));
         var h = Math.max(2, Math.round(video.videoHeight * scale));
         var canvas = els.selfCanvas;
@@ -424,7 +454,7 @@
           blob.arrayBuffer().then(function (buf) {
             return sendFrame(1, new Uint8Array(buf));
           }).then(function () { camEncoding = false; }, function () { camEncoding = false; });
-        }, "image/jpeg", 0.55);
+        }, "image/jpeg", tier.quality);
       }
       function stopCamera(sendState) {
         camOn = false;
@@ -443,7 +473,7 @@
         }
         try {
           camStream = await navigator.mediaDevices.getUserMedia({
-            video: { facingMode: "user", width: { ideal: 720 } },
+            video: { facingMode: "user", width: { ideal: 480 } },
             audio: false
           });
         } catch (e) {
@@ -711,6 +741,9 @@
         if (!frame) return;
         lastFrameAt = Date.now();
         if (frame.kind === 1) {
+          lastVideoAt = lastFrameAt;
+          rxVideoFrames++;
+          rxVideoBytes += buffer.byteLength;
           queueVideo(frame);
         } else {
           // Audio decrypts in arrival order on a promise chain,
@@ -776,6 +809,25 @@
           }
         } else if (msg.type === "ended") {
           showEnded(msg.message);
+        } else if (msg.type === "rx-stats") {
+          // The host is starving on our camera: step the
+          // sender tier down (rate-limited). Clean reports
+          // step it back up slowly.
+          var gapMs = typeof msg.gap_ms === "number" ? msg.gap_ms : 0;
+          if (gapMs > 2000) {
+            camGoodReports = 0;
+            var nowMs = Date.now();
+            if (camTier > 0 && nowMs - camLastDowngradeAt >= 3000) {
+              camTier--;
+              camLastDowngradeAt = nowMs;
+            }
+          } else if (camOn) {
+            camGoodReports++;
+            if (camGoodReports >= 4 && camTier < CAM_TIERS.length - 1) {
+              camTier++;
+              camGoodReports = 0;
+            }
+          }
         } else if (msg.type === "peer-media") {
           hostVideoOn = !!msg.video;
           els.camOff.className = "camoff" + (msg.video ? "" : " on");
